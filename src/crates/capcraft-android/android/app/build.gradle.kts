@@ -14,6 +14,9 @@ val crateDir: File = rootDir.parentFile
 val cargoWorkspaceDir: File = crateDir.parentFile.parentFile
 val rustAbis: List<String> =
     providers.gradleProperty("capcraft.abis").getOrElse("arm64-v8a").split(',').map { it.trim() }.filter { it.isNotEmpty() }
+require(rustAbis.isNotEmpty() && rustAbis.all { it in setOf("arm64-v8a", "x86_64", "armeabi-v7a") }) {
+    "Unsupported Android ABI in $rustAbis"
+}
 val minApi = 29
 
 // The app's version: gradle.properties' capcraft.version. The version code follows from it
@@ -57,10 +60,8 @@ val cargoExecutable: String = run {
     providers.environmentVariable("CARGO").orNull ?: if (rustup.isFile) rustup.absolutePath else exe
 }
 
-/** Where sherpa-onnx's runtime libraries for arm64 are (src/scripts/sherpa-mobile.sh). */
-val sherpaLibDir: String =
-    providers.environmentVariable("SHERPA_ONNX_LIB_DIR").orNull
-        ?: File(cargoWorkspaceDir, "vendor/sherpa-onnx/jniLibs/arm64-v8a").absolutePath
+// mobile-env.sh supplies one target at a time. Without it use the per-ABI vendor directories.
+val sherpaLibDir = providers.environmentVariable("SHERPA_ONNX_LIB_DIR").orElse("")
 
 /** Builds `libcapcraft_android.so` (release profile) for each ABI with cargo-ndk. */
 abstract class CargoNdkBuild : DefaultTask() {
@@ -76,7 +77,9 @@ abstract class CargoNdkBuild : DefaultTask() {
     @TaskAction
     fun build() {
         val targets = abis.get().flatMap { listOf("-t", it) }
-        val out = outputDir.get().asFile.absolutePath
+        val out = File(temporaryDir, "cargo")
+        out.deleteRecursively()
+        out.mkdirs()
         // Reproducible: the library mustn't hold the paths it was built in.
         val cargoHome = System.getenv("CARGO_HOME")?.takeIf { it.isNotBlank() } ?: File(System.getProperty("user.home"), ".cargo").absolutePath
         val remap = listOf(
@@ -89,17 +92,41 @@ abstract class CargoNdkBuild : DefaultTask() {
             environment("CARGO_ENCODED_RUSTFLAGS", remap.joinToString("\u001f"))
             commandLine(
                 listOf(cargo.get(), "ndk") + targets +
-                    listOf("--platform", apiLevel.get().toString(), "-o", out, "build", "--release", "-p", "capcraft-android", "--lib"),
+                    listOf("--platform", apiLevel.get().toString(), "-o", out.absolutePath, "build", "--locked", "--release", "-p", "capcraft-android", "--lib"),
             )
         }
-        // cargo-ndk copies every shared library cargo left behind; the app ships its own library
-        // and the runtime libraries sherpa-onnx needs (its C API, ONNX Runtime, libc++).
-        val keep = setOf("libcapcraft_android.so")
-        File(out).walk().filter { it.isFile && it.name !in keep }.forEach { it.delete() }
-        val runtime = File(runtimeLibs.get())
-        if (runtime.isDirectory && "arm64-v8a" in abis.get()) {
-            runtime.listFiles { f -> f.extension == "so" }.orEmpty().forEach { lib ->
-                lib.copyTo(File(out, "arm64-v8a/${lib.name}"), overwrite = true)
+        // Stage only the four libraries used by the app, even if cargo-ndk also copied
+        // leftover libraries from an earlier build. Never mix runtimes across ABIs.
+        val destination = outputDir.get().asFile
+        check(destination.deleteRecursively()) { "Cannot clear $destination" }
+        for (abi in abis.get()) {
+            val runtime = if (runtimeLibs.get().isBlank()) {
+                File(workspaceDir.get(), "vendor/sherpa-onnx/jniLibs/$abi")
+            } else {
+                File(runtimeLibs.get())
+            }
+            val libs = listOf(
+                File(out, "$abi/libcapcraft_android.so"),
+                File(runtime, "libsherpa-onnx-c-api.so"),
+                File(runtime, "libonnxruntime.so"),
+                File(runtime, "libc++_shared.so"),
+            )
+            val machine = when (abi) {
+                "arm64-v8a" -> 183
+                "x86_64" -> 62
+                "armeabi-v7a" -> 40
+                else -> error("Unsupported ABI $abi")
+            }
+            for (lib in libs) {
+                check(lib.isFile) { "Missing $abi library $lib" }
+                val header = lib.inputStream().use { it.readNBytes(20) }
+                // Little-endian ELF e_machine, including the high byte.
+                check(header.size == 20 && header[0] == 0x7f.toByte() &&
+                    String(header, 1, 3, Charsets.US_ASCII) == "ELF" && header[5].toInt() == 1 &&
+                    header[18] == machine.toByte() && header[19].toInt() == 0) {
+                    "Expected an Android $abi library at $lib"
+                }
+                lib.copyTo(File(destination, "$abi/${lib.name}"))
             }
         }
     }
@@ -121,7 +148,7 @@ abstract class UniffiBindgen : DefaultTask() {
         execOperations.exec {
             workingDir(workspaceDir.get())
             commandLine(
-                cargo.get(), "run", "--quiet", "-p", "capcraft-android-bindgen", "--",
+                cargo.get(), "run", "--locked", "--quiet", "-p", "capcraft-android-bindgen", "--",
                 "generate", library.get().asFile.absolutePath, "--language", "kotlin", "--out-dir", out.absolutePath, "--no-format",
             )
         }

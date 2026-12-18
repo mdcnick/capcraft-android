@@ -157,6 +157,28 @@ CapCraft for Android is in beta.
   ```
 * then enter `src/crates/capcraft-android/android` and run `./gradlew assembleRelease`.
 
+### Android emulator build
+
+For an x86-64 Android device, start a fresh shell in `src` with the build tools below installed and `ANDROID_HOME` set. Build one architecture per invocation so the native linker uses the matching FFmpeg and ONNX libraries.
+
+```sh
+rustup target add x86_64-linux-android
+scripts/ffmpeg-mobile.sh x86_64-linux-android
+scripts/sherpa-mobile.sh x86_64-linux-android
+eval "$(scripts/mobile-env.sh x86_64-linux-android)"
+export GGML_NATIVE=OFF
+cd crates/capcraft-android/android
+./gradlew assembleDebug -Pcapcraft.abis=x86_64
+```
+
+The debug build has a separate app ID. Before installing, check `app/build/outputs/apk/debug/app-debug.apk` for the engine, sherpa C API, ONNX Runtime and shared C++ library under `lib/x86_64/`.
+
+### Verifying the build inputs
+
+The build checks SHA-256 before unpacking FFmpeg or sherpa-onnx. For a custom FFmpeg version, supply both `FFMPEG_VERSION` and `FFMPEG_SHA256` after verifying the [release signature](https://ffmpeg.org/download.html). When changing sherpa-onnx, refresh both archive digests in `scripts/sherpa-mobile.sh` against the [publisher's release assets](https://github.com/k2-fsa/sherpa-onnx/releases). Run `scripts/tests/verified-download.sh` from `src` to check rejection of incorrect archive bytes offline.
+
+To test native library packaging separately, run both sherpa setup commands above from `src` and then `scripts/tests/android-packaging.sh`. The test compiles a small engine stand-in with the NDK and checks the real runtime libraries for both architectures. It also checks that Gradle rejects a mixed build. Run `cargo test --locked -p concat-core -p concat-project` for the timeline and project tests.
+
 Build time dependencies:
 
 <details>

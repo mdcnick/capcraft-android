@@ -23,6 +23,16 @@ target=${1:?target triple: aarch64-linux-android, x86_64-linux-android or aarch6
 workspace=$(cd "$(dirname "$0")/.." && pwd)
 version=$(grep -A1 'name = "sherpa-onnx-sys"' "$workspace/Cargo.lock" | sed -n 's/^version = "\(.*\)"/\1/p')
 release=https://github.com/k2-fsa/sherpa-onnx/releases/download
+source "$workspace/scripts/verified-download.sh"
+case "$version" in
+  1.13.7)
+    android_sha=7208b26f5109777d1c3c22a45f04665419d6f3ea81f6811a2dfd5ff2d7622e6e
+    ios_sha=72db1b34ff75c6b4f3f40a73d46c4241e1c2b23599638975c66ad6dec10bb298
+    ;;
+  *) echo "Update the verified sherpa-onnx hashes for $version" >&2; exit 1 ;;
+esac
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
 
 case "$target" in
   aarch64-linux-android|x86_64-linux-android)
@@ -38,16 +48,11 @@ case "$target" in
     [ -d "$ndk" ] || { echo "no Android NDK: set ANDROID_NDK_HOME" >&2; exit 1; }
     host_tag=$(ls "$ndk/toolchains/llvm/prebuilt" | head -1)
     echo "Fetching sherpa-onnx $version for Android"
-    mkdir -p "$out"
-    curl -fsSL --retry 5 --retry-all-errors -o "$out/sherpa-onnx-android.tar.bz2" \
-      "$release/v$version/sherpa-onnx-v$version-android.tar.bz2"
-    tar -xjf "$out/sherpa-onnx-android.tar.bz2" -C "$out"
-    rm "$out/sherpa-onnx-android.tar.bz2"
-    # Only the ABI the app is built for ships; the rest is left behind.
-    find "$out/jniLibs" -mindepth 1 -maxdepth 1 -type d ! -name "$abi" -exec rm -rf {} +
-    # The C API and its runtime are what the engine loads; the JNI and
-    # C++ bindings are for other languages.
-    rm -f "$out/jniLibs/$abi/libsherpa-onnx-jni.so" "$out/jniLibs/$abi/libsherpa-onnx-cxx-api.so"
+    verified_download "$release/v$version/sherpa-onnx-v$version-android.tar.bz2" "$tmp/android.tar.bz2" "$android_sha"
+    tar -xjf "$tmp/android.tar.bz2" -C "$tmp"
+    # Keep previously prepared ABIs and only stage the two libraries the engine loads.
+    mkdir -p "$out/jniLibs/$abi"
+    cp "$tmp/jniLibs/$abi/"{libsherpa-onnx-c-api,libonnxruntime}.so "$out/jniLibs/$abi/"
     cp "$ndk/toolchains/llvm/prebuilt/$host_tag/sysroot/usr/lib/$target/libc++_shared.so" \
       "$out/jniLibs/$abi/"
     echo "sherpa-onnx for Android is in $out/jniLibs"
@@ -57,9 +62,8 @@ case "$target" in
     out=${2:-$workspace/vendor/sherpa-onnx/ios}
     echo "Fetching sherpa-onnx $version for iOS"
     mkdir -p "$out"
-    curl -fsSL --retry 5 --retry-all-errors -o "$out/sherpa-onnx-ios.zip" \
-      "$release/xcframework/sherpa-onnx-v$version-ios-shared-onnxruntime-static.xcframework.zip"
-    (cd "$out" && unzip -qo sherpa-onnx-ios.zip && rm sherpa-onnx-ios.zip)
+    verified_download "$release/xcframework/sherpa-onnx-v$version-ios-shared-onnxruntime-static.xcframework.zip" "$tmp/ios.zip" "$ios_sha"
+    unzip -qo "$tmp/ios.zip" -d "$out"
     framework=$(find "$out" -maxdepth 2 -name '*.xcframework' | head -1)
     [ -n "$framework" ] || { echo "no xcframework in the archive" >&2; exit 1; }
     binary=$framework/ios-arm64/SherpaOnnxC.framework/SherpaOnnxC

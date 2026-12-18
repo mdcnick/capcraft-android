@@ -24,7 +24,13 @@ set -euo pipefail
 target=${1:?target triple: aarch64-linux-android, x86_64-linux-android, aarch64-apple-ios or aarch64-apple-ios-sim}
 workspace=$(cd "$(dirname "$0")/.." && pwd)
 out=${2:-$workspace/vendor/ffmpeg/$target}
-version=${FFMPEG_VERSION:-8.1}
+source "$workspace/scripts/verified-download.sh"
+version=${FFMPEG_VERSION:-8.1.4}
+if [[ $version == 8.1.4 ]]; then
+  sha256=8155bdaf6640bfcec206d543a152832d1737a225eb64edf7d9e4f912f0f04bac
+else
+  sha256=${FFMPEG_SHA256:?Set FFMPEG_SHA256 for a custom FFmpeg release}
+fi
 # Oldest OS each build runs on. Android 8.0 is where AAudio, the audio
 # path the engine plays through, appears; iOS 15 is where Slint draws.
 android_api=${ANDROID_API:-26}
@@ -32,19 +38,20 @@ ios_min=${IPHONEOS_DEPLOYMENT_TARGET:-15.0}
 jobs=$(getconf _NPROCESSORS_ONLN 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)
 
 work=${FFMPEG_WORK_DIR:-$workspace/vendor/ffmpeg/src}
-src=$work/ffmpeg-$version
+case "$target" in
+  aarch64-linux-android|x86_64-linux-android|aarch64-apple-ios|aarch64-apple-ios-sim) ;;
+  *) echo "unknown target $target" >&2; exit 1 ;;
+esac
+[[ $version =~ ^[0-9]+([.][0-9]+)+$ ]] || { echo "Invalid FFmpeg version" >&2; exit 1; }
 mkdir -p "$work"
-if [ ! -f "$src/configure" ]; then
-  echo "Fetching FFmpeg $version"
-  curl -fsSL --retry 5 --retry-all-errors -o "$work/ffmpeg-$version.tar.xz" \
-    "https://ffmpeg.org/releases/ffmpeg-$version.tar.xz"
-  tar -xf "$work/ffmpeg-$version.tar.xz" -C "$work"
-fi
-
-# One build tree per target, so two phones can be built from one source.
-build=$work/build-$target
-rm -rf "$build"
-mkdir -p "$build"
+# Never run configure from a stale or partially extracted source directory.
+tmp=$(mktemp -d "$work/build-$target.XXXXXXXX")
+trap 'rm -rf "$tmp"' EXIT
+verified_download "https://ffmpeg.org/releases/ffmpeg-$version.tar.xz" "$tmp/source.tar.xz" "$sha256"
+tar -xf "$tmp/source.tar.xz" -C "$tmp"
+src=$tmp/ffmpeg-$version
+build=$tmp/build
+mkdir "$build"
 
 # Flags shared by every phone build. No programs, no docs, no shared
 # libraries: the engine links the archives into one binary. Position
